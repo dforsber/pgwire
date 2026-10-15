@@ -72,18 +72,19 @@ impl Message for RowDescription {
     }
 
     fn decode_body(buf: &mut BytesMut, _: usize, _ctx: &DecodeContext) -> PgWireResult<Self> {
-        let fields_len = buf.get_i16();
+        let fields_len = buf.try_get_i16().map_err(codec::truncated)?;
+        codec::ensure_count(fields_len as usize, 19, buf)?;
         let mut fields = Vec::with_capacity(fields_len as usize);
 
         for _ in 0..fields_len {
             let field = FieldDescription {
-                name: codec::get_cstring(buf).unwrap_or_else(|| "".to_owned()),
-                table_id: buf.get_i32(),
-                column_id: buf.get_i16(),
-                type_id: buf.get_u32(),
-                type_size: buf.get_i16(),
-                type_modifier: buf.get_i32(),
-                format_code: buf.get_i16(),
+                name: codec::get_cstring(buf)?.unwrap_or_else(|| "".to_owned()),
+                table_id: buf.try_get_i32().map_err(codec::truncated)?,
+                column_id: buf.try_get_i16().map_err(codec::truncated)?,
+                type_id: buf.try_get_u32().map_err(codec::truncated)?,
+                type_size: buf.try_get_i16().map_err(codec::truncated)?,
+                type_modifier: buf.try_get_i32().map_err(codec::truncated)?,
+                format_code: buf.try_get_i16().map_err(codec::truncated)?,
             };
 
             fields.push(field);
@@ -129,11 +130,12 @@ impl Message for ParameterDescription {
     }
 
     fn decode_body(buf: &mut BytesMut, _: usize, _ctx: &DecodeContext) -> PgWireResult<Self> {
-        let types_len = buf.get_u16();
+        let types_len = buf.try_get_u16().map_err(codec::truncated)?;
+        codec::ensure_count(types_len as usize, 4, buf)?;
         let mut types = Vec::with_capacity(types_len as usize);
 
         for _ in 0..types_len {
-            types.push(buf.get_i32() as u32);
+            types.push(buf.try_get_i32().map_err(codec::truncated)? as u32);
         }
 
         Ok(ParameterDescription { types })
@@ -178,11 +180,35 @@ impl Message for DataRow {
         Ok(())
     }
 
-    fn decode_body(buf: &mut BytesMut, msg_len: usize, _ctx: &DecodeContext) -> PgWireResult<Self> {
-        let field_count = buf.get_i16();
-        // get body size from packet
-        let data = buf.split_to(msg_len - 4 - 2);
-
+    fn decode_body(
+        buf: &mut BytesMut,
+        _msg_len: usize,
+        _ctx: &DecodeContext,
+    ) -> PgWireResult<Self> {
+        let field_count = buf.try_get_i16().map_err(codec::truncated)?;
+        codec::ensure_count(field_count as usize, 4, buf)?;
+        // Validate through a borrowed cursor; retain the data without copying.
+        let data = buf.split();
+        let mut fields = data.as_ref();
+        for _ in 0..field_count {
+            let len = fields.try_get_i32().map_err(codec::truncated)?;
+            if len >= 0 {
+                let len = len as usize;
+                if len > fields.remaining() {
+                    return Err(codec::truncated("row field"));
+                }
+                fields.advance(len);
+            } else if len != -1 {
+                return Err(crate::error::PgWireError::InvalidMessage(
+                    "invalid row field length",
+                ));
+            }
+        }
+        if fields.has_remaining() {
+            return Err(crate::error::PgWireError::InvalidMessage(
+                "trailing row data",
+            ));
+        }
         Ok(DataRow { data, field_count })
     }
 }

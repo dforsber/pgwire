@@ -34,7 +34,14 @@ impl Message for CopyData {
     }
 
     fn decode_body(buf: &mut BytesMut, len: usize, _ctx: &DecodeContext) -> PgWireResult<Self> {
-        let data = buf.split_to(len - 4).freeze();
+        let data = codec::take(
+            buf,
+            len.checked_sub(4)
+                .ok_or(crate::error::PgWireError::InvalidMessage(
+                    "short COPY message",
+                ))?,
+        )?
+        .freeze();
         Ok(Self::new(data))
     }
 }
@@ -88,7 +95,7 @@ impl Message for CopyFail {
     }
 
     fn decode_body(buf: &mut BytesMut, _len: usize, _ctx: &DecodeContext) -> PgWireResult<Self> {
-        let msg = codec::get_cstring(buf).unwrap_or_else(|| "".to_owned());
+        let msg = codec::get_cstring(buf)?.unwrap_or_else(|| "".to_owned());
         Ok(Self::new(msg))
     }
 }
@@ -128,11 +135,12 @@ impl Message for CopyInResponse {
     }
 
     fn decode_body(buf: &mut BytesMut, _len: usize, _ctx: &DecodeContext) -> PgWireResult<Self> {
-        let format = buf.get_i8();
-        let columns = buf.get_i16();
+        let format = buf.try_get_i8().map_err(codec::truncated)?;
+        let columns = buf.try_get_i16().map_err(codec::truncated)?;
+        codec::ensure_count(columns as usize, 2, buf)?;
         let mut column_formats = Vec::with_capacity(columns as usize);
         for _ in 0..columns {
-            column_formats.push(buf.get_i16());
+            column_formats.push(buf.try_get_i16().map_err(codec::truncated)?);
         }
 
         Ok(Self::new(format, columns, column_formats))
@@ -174,11 +182,12 @@ impl Message for CopyOutResponse {
     }
 
     fn decode_body(buf: &mut BytesMut, _len: usize, _ctx: &DecodeContext) -> PgWireResult<Self> {
-        let format = buf.get_i8();
-        let columns = buf.get_i16();
+        let format = buf.try_get_i8().map_err(codec::truncated)?;
+        let columns = buf.try_get_i16().map_err(codec::truncated)?;
+        codec::ensure_count(columns as usize, 2, buf)?;
         let mut column_formats = Vec::with_capacity(columns as usize);
         for _ in 0..columns {
-            column_formats.push(buf.get_i16());
+            column_formats.push(buf.try_get_i16().map_err(codec::truncated)?);
         }
 
         Ok(Self::new(format, columns, column_formats))
@@ -220,11 +229,12 @@ impl Message for CopyBothResponse {
     }
 
     fn decode_body(buf: &mut BytesMut, _len: usize, _ctx: &DecodeContext) -> PgWireResult<Self> {
-        let format = buf.get_i8();
-        let columns = buf.get_i16();
+        let format = buf.try_get_i8().map_err(codec::truncated)?;
+        let columns = buf.try_get_i16().map_err(codec::truncated)?;
+        codec::ensure_count(columns as usize, 2, buf)?;
         let mut column_formats = Vec::with_capacity(columns as usize);
         for _ in 0..columns {
-            column_formats.push(buf.get_i16());
+            column_formats.push(buf.try_get_i16().map_err(codec::truncated)?);
         }
 
         Ok(Self::new(format, columns, column_formats))

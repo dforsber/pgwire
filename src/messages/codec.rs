@@ -4,31 +4,38 @@ use bytes::{Buf, BufMut, BytesMut};
 
 use crate::error::{PgWireError, PgWireResult};
 
-/// Get null-terminated string, returns None when empty cstring read.
-///
-/// Note that this implementation will also advance cursor by 1 after reading
-/// empty cstring. This behaviour works for how postgres wire protocol handling
-/// key-value pairs, which is ended by a single `\0`
-pub(crate) fn get_cstring(buf: &mut BytesMut) -> Option<String> {
-    let mut i = 0;
-
-    if buf.remaining() == 0 {
-        return None;
-    }
-
-    // with bound check to prevent invalid format
-    while i < buf.remaining() && buf[i] != b'\0' {
-        i += 1;
-    }
-
-    // i+1: include the '\0'
-    // move cursor to the end of cstring
-    let string_buf = buf.split_to(i + 1);
-
-    if i == 0 {
+/// Read a UTF-8 C string. Only an actual empty string is `None`;
+/// missing termination and invalid UTF-8 are malformed complete messages.
+pub(crate) fn get_cstring(buf: &mut BytesMut) -> PgWireResult<Option<String>> {
+    let end = buf
+        .iter()
+        .position(|b| *b == 0)
+        .ok_or(PgWireError::InvalidMessage("unterminated string"))?;
+    let value =
+        str::from_utf8(&buf[..end]).map_err(|_| PgWireError::InvalidMessage("invalid UTF-8"))?;
+    let value = if value.is_empty() {
         None
     } else {
-        Some(String::from_utf8_lossy(&string_buf[..i]).into_owned())
+        Some(value.to_owned())
+    };
+    buf.advance(end + 1);
+    Ok(value)
+}
+
+pub(crate) fn truncated(_: impl std::fmt::Debug) -> PgWireError {
+    PgWireError::InvalidMessage("truncated field")
+}
+
+pub(crate) fn take(buf: &mut BytesMut, length: usize) -> PgWireResult<BytesMut> {
+    ensure_count(length, 1, buf)?;
+    Ok(buf.split_to(length))
+}
+
+pub(crate) fn finish(buf: &BytesMut) -> PgWireResult<()> {
+    if buf.is_empty() {
+        Ok(())
+    } else {
+        Err(PgWireError::InvalidMessage("trailing message bytes"))
     }
 }
 
@@ -57,6 +64,19 @@ pub(crate) fn get_length(buf: &BytesMut, offset: usize) -> Option<usize> {
     }
 }
 
+/// Validate an on-wire element count before it is used to pre-allocate a
+/// collection. Counts are unsigned; `count` elements of `elem_size` bytes each
+/// must fit in the remaining buffer, or the message cannot be real.
+pub(crate) fn ensure_count(count: usize, elem_size: usize, buf: &BytesMut) -> PgWireResult<()> {
+    let remaining = buf.remaining();
+    let needed = count.saturating_mul(elem_size);
+    if needed > remaining {
+        Err(PgWireError::InvalidElementCount(count, needed, remaining))
+    } else {
+        Ok(())
+    }
+}
+
 /// Check if message_length matches and move the cursor to right position then
 /// call the `decode_fn` for the body
 pub(crate) fn decode_packet<T, F>(
@@ -69,13 +89,21 @@ where
     F: Fn(&mut BytesMut, usize) -> PgWireResult<T>,
 {
     if let Some(msg_len) = get_length(buf, offset) {
+        if msg_len < 4 {
+            return Err(PgWireError::InvalidMessage("length below header"));
+        }
         if msg_len > max_size {
-            return Err(PgWireError::MessageTooLarge(msg_len, max_size));
+            return Err(PgWireError::MessageTooLarge(max_size, msg_len));
         }
 
         if buf.remaining() >= msg_len + offset {
-            buf.advance(offset + 4);
-            return decode_fn(buf, msg_len).map(|r| Some(r));
+            // Isolate this frame before parsing any field. A following frame
+            // must never supply missing terminators, counts or payload bytes.
+            let mut body = buf.split_to(msg_len + offset);
+            body.advance(offset + 4);
+            let message = decode_fn(&mut body, msg_len)?;
+            finish(&body)?;
+            return Ok(Some(message));
         }
     }
 
@@ -107,14 +135,14 @@ mod test {
         buf.put(&b"a cstring\0"[..]);
         buf.put(&b"\0"[..]);
 
-        assert_eq!(Some("a cstring".into()), get_cstring(&mut buf));
-        assert_eq!(None, get_cstring(&mut buf));
+        assert_eq!(Some("a cstring".into()), get_cstring(&mut buf).unwrap());
+        assert_eq!(None, get_cstring(&mut buf).unwrap());
     }
 
     #[test]
     fn get_cstring_empty() {
         let mut buf = BytesMut::new();
 
-        assert_eq!(None, get_cstring(&mut buf));
+        assert!(get_cstring(&mut buf).is_err());
     }
 }

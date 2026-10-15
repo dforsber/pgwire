@@ -48,13 +48,14 @@ impl Message for Parse {
         _: usize,
         _ctx: &DecodeContext,
     ) -> PgWireResult<Self> {
-        let name = codec::get_cstring(buf);
-        let query = codec::get_cstring(buf).unwrap_or_else(|| "".to_owned());
-        let type_oid_count = buf.get_u16();
+        let name = codec::get_cstring(buf)?;
+        let query = codec::get_cstring(buf)?.unwrap_or_else(|| "".to_owned());
+        let type_oid_count = buf.try_get_u16().map_err(codec::truncated)?;
+        codec::ensure_count(type_oid_count as usize, 4, buf)?;
 
         let mut type_oids = Vec::with_capacity(type_oid_count as usize);
         for _ in 0..type_oid_count {
-            type_oids.push(buf.get_u32());
+            type_oids.push(buf.try_get_u32().map_err(codec::truncated)?);
         }
 
         Ok(Parse {
@@ -137,8 +138,14 @@ impl Message for Close {
         _: usize,
         _ctx: &DecodeContext,
     ) -> PgWireResult<Self> {
-        let target_type = buf.get_u8();
-        let name = codec::get_cstring(buf);
+        let target_type = buf.try_get_u8().map_err(codec::truncated)?;
+        if !matches!(
+            target_type,
+            TARGET_TYPE_BYTE_STATEMENT | TARGET_TYPE_BYTE_PORTAL
+        ) {
+            return Err(crate::error::PgWireError::InvalidTargetType(target_type));
+        }
+        let name = codec::get_cstring(buf)?;
 
         Ok(Close { target_type, name })
     }
@@ -251,35 +258,56 @@ impl Message for Bind {
         _: usize,
         _ctx: &DecodeContext,
     ) -> PgWireResult<Self> {
-        let portal_name = codec::get_cstring(buf);
-        let statement_name = codec::get_cstring(buf);
+        let portal_name = codec::get_cstring(buf)?;
+        let statement_name = codec::get_cstring(buf)?;
 
-        let parameter_format_code_len = buf.get_u16();
+        let parameter_format_code_len = buf.try_get_u16().map_err(codec::truncated)?;
+        codec::ensure_count(parameter_format_code_len as usize, 2, buf)?;
         let mut parameter_format_codes = Vec::with_capacity(parameter_format_code_len as usize);
 
         for _ in 0..parameter_format_code_len {
-            parameter_format_codes.push(buf.get_i16());
+            parameter_format_codes.push(buf.try_get_i16().map_err(codec::truncated)?);
         }
 
-        let parameter_len = buf.get_u16();
+        let parameter_len = buf.try_get_u16().map_err(codec::truncated)?;
+        codec::ensure_count(parameter_len as usize, 4, buf)?;
         let mut parameters = Vec::with_capacity(parameter_len as usize);
         for _ in 0..parameter_len {
-            let data_len = buf.get_i32();
+            let data_len = buf.try_get_i32().map_err(codec::truncated)?;
 
             if data_len >= 0 {
-                parameters.push(Some(buf.split_to(data_len as usize).freeze()));
-            } else {
+                parameters.push(Some(codec::take(buf, data_len as usize)?.freeze()));
+            } else if data_len == -1 {
                 parameters.push(None);
+            } else {
+                return Err(crate::error::PgWireError::InvalidMessage(
+                    "invalid parameter length",
+                ));
             }
         }
 
-        let result_column_format_code_len = buf.get_i16();
+        let result_column_format_code_len = buf.try_get_u16().map_err(codec::truncated)?;
+        codec::ensure_count(result_column_format_code_len as usize, 2, buf)?;
         let mut result_column_format_codes =
             Vec::with_capacity(result_column_format_code_len as usize);
         for _ in 0..result_column_format_code_len {
-            result_column_format_codes.push(buf.get_i16());
+            result_column_format_codes.push(buf.try_get_i16().map_err(codec::truncated)?);
         }
 
+        if parameter_format_codes
+            .iter()
+            .chain(&result_column_format_codes)
+            .any(|c| !matches!(c, 0 | 1))
+        {
+            return Err(crate::error::PgWireError::InvalidMessage(
+                "invalid format code",
+            ));
+        }
+        if parameter_format_codes.len() > 1 && parameter_format_codes.len() != parameters.len() {
+            return Err(crate::error::PgWireError::InvalidMessage(
+                "parameter format count mismatch",
+            ));
+        }
         Ok(Bind {
             portal_name,
             statement_name,
@@ -362,8 +390,14 @@ impl Message for Describe {
         _: usize,
         _ctx: &DecodeContext,
     ) -> PgWireResult<Self> {
-        let target_type = buf.get_u8();
-        let name = codec::get_cstring(buf);
+        let target_type = buf.try_get_u8().map_err(codec::truncated)?;
+        if !matches!(
+            target_type,
+            TARGET_TYPE_BYTE_STATEMENT | TARGET_TYPE_BYTE_PORTAL
+        ) {
+            return Err(crate::error::PgWireError::InvalidTargetType(target_type));
+        }
+        let name = codec::get_cstring(buf)?;
 
         Ok(Describe { target_type, name })
     }
@@ -400,8 +434,8 @@ impl Message for Execute {
         _: usize,
         _ctx: &DecodeContext,
     ) -> PgWireResult<Self> {
-        let name = codec::get_cstring(buf);
-        let max_rows = buf.get_i32();
+        let name = codec::get_cstring(buf)?;
+        let max_rows = buf.try_get_i32().map_err(codec::truncated)?;
 
         Ok(Execute { name, max_rows })
     }

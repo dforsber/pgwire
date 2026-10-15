@@ -212,6 +212,19 @@ impl PgWireFrontendMessage {
     }
 
     pub fn decode(buf: &mut BytesMut, ctx: &DecodeContext) -> PgWireResult<Option<Self>> {
+        if ctx.awaiting_ssl || ctx.awaiting_startup {
+            if let Some(len) = codec::get_length(buf, 0) {
+                if len < 8 {
+                    return Err(PgWireError::InvalidStartupMessage);
+                }
+                if len > startup::MAXIMUM_STARTUP_MESSAGE_LEN {
+                    return Err(PgWireError::MessageTooLarge(
+                        startup::MAXIMUM_STARTUP_MESSAGE_LEN,
+                        len,
+                    ));
+                }
+            }
+        }
         if ctx.awaiting_ssl {
             // Connection just estabilished, the incoming message can be:
             // - SSLRequest
@@ -683,6 +696,7 @@ mod test {
         ctx.awaiting_startup = false;
 
         let mut row0 = DataRow::default();
+        row0.field_count = 3;
         row0.data.put_i32(4);
         row0.data.put_slice("data".as_bytes());
         row0.data.put_i32(4);

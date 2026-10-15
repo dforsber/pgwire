@@ -1,0 +1,34 @@
+{
+  "status": "COMPONENT_TESTS_PASS_PRODUCT_REPLAY_PENDING",
+  "linux": {
+    "unit_tests": 37,
+    "regression_tests": 6,
+    "log_sha256": "a5046663471c377ea120d177c1035d5a3c335d2738f575b8bf217706444cb0fe",
+    "source_manifest_sha256": "406a4d1fa5442a7ba885755aec50e138a8237740c3f7a95f30ae12d7fa561ac2",
+    "manifest": "Protocol-only manifest compiles real unmodified source modules and their original unit tests; API/server features deliberately not enabled here."
+  },
+  "product_build": {
+    "exit_code": 0,
+    "seconds": 234.1789607501123,
+    "final_guard": "PASS",
+    "log_sha256": "7171f87fd7660587a438dd9f5bf59ba93d009d65c04ff616d0885919f4e5748e"
+  },
+  "upstream": {
+    "head": "e272119c4d06ba697a00165166146141da9c3615",
+    "log_sha256": "7eccfdcd98d4e2e2bb1fdb6557c23936d549fa8072b47254cc0732fdfc6264ca",
+    "result": "six malformed expectations fail; valid control passes"
+  },
+  "source_files": {
+    "src/error.rs": "8532458a5f72096601c0c26c47f05775c3f4fb8eceba4b0cd0b18534f464b2c6",
+    "src/messages/cancel.rs": "429f63bdf902c15d261fd477341a962b72765dfb1aa49f381772917a02577321",
+    "src/messages/codec.rs": "bd34070fa7e6c4c75f377f7c7615559939b9942ca09c11294f4d9933e7914c9f",
+    "src/messages/copy.rs": "0da53a4f78f0849973532aa26a1c082381a83df3c24e5261dc3488e6059364bd",
+    "src/messages/data.rs": "61fa1244684ac6b6afdb66974af48e3a1fab9e13e6847e67592ade72124769dc",
+    "src/messages/extendedquery.rs": "c4be45f8a899386eb01514454e228d0a2845ef597affb151534e68c5d1533083",
+    "src/messages/mod.rs": "7fa1aaeb04f1af655232f44fe6dbdd3e4c3497a6a32c6a2922ed0fe40f4ea44e",
+    "src/messages/response.rs": "9e86a1146a06e1221f1ceb0e75d3b5304a1b20165109c3e5a22cb082d48efebc",
+    "src/messages/simplequery.rs": "6f3baf3f8492fc07f047d3acfc1a24548aeb07f22dd57fe9c4737cd6779d62fe",
+    "src/messages/startup.rs": "f72994045e70602b0a5e897315c204e3c7aeebb515a0e2c8f147a07994646e1a",
+    "tests/decoder_boundaries.rs": "1aee0f1e7fcb868691708c714b3c08622b74a7a2e30680d63de6c74ef296b51d"
+  }
+}

@@ -88,7 +88,7 @@ impl Message for Startup {
         }
 
         // parse
-        let protocol_number_major = buf.get_u16();
+        let protocol_number_major = buf.try_get_u16().map_err(codec::truncated)?;
 
         // ensure the protocol version is correct and supported
         if !(Self::PG_PROTOCOL_EARLIEST..=Self::PG_PROTOCOL_LATEST).contains(&protocol_number_major)
@@ -96,12 +96,12 @@ impl Message for Startup {
             return Err(PgWireError::InvalidStartupMessage);
         }
 
-        let protocol_number_minor = buf.get_u16();
+        let protocol_number_minor = buf.try_get_u16().map_err(codec::truncated)?;
 
         // end by reading the last \0
         let mut parameters = BTreeMap::new();
-        while let Some(key) = codec::get_cstring(buf) {
-            let value = codec::get_cstring(buf).unwrap_or_else(|| "".to_owned());
+        while let Some(key) = codec::get_cstring(buf)? {
+            let value = codec::get_cstring(buf)?.unwrap_or_else(|| "".to_owned());
             parameters.insert(key, value);
         }
 
@@ -191,26 +191,41 @@ impl Message for Authentication {
     }
 
     fn decode_body(buf: &mut BytesMut, msg_len: usize, _ctx: &DecodeContext) -> PgWireResult<Self> {
-        let code = buf.get_i32();
+        let code = buf.try_get_i32().map_err(codec::truncated)?;
         let msg = match code {
             0 => Authentication::Ok,
 
             2 => Authentication::KerberosV5,
             3 => Authentication::CleartextPassword,
             5 => {
-                let mut salt_vec = vec![0; 4];
-                buf.copy_to_slice(&mut salt_vec);
+                let salt_vec = codec::take(buf, 4)?.to_vec();
                 Authentication::MD5Password(salt_vec)
             }
             10 => {
                 let mut methods = Vec::new();
-                while let Some(method) = codec::get_cstring(buf) {
+                while let Some(method) = codec::get_cstring(buf)? {
                     methods.push(method);
                 }
                 Authentication::SASL(methods)
             }
-            11 => Authentication::SASLContinue(buf.split_to(msg_len - 8).freeze()),
-            12 => Authentication::SASLFinal(buf.split_to(msg_len - 8).freeze()),
+            11 => Authentication::SASLContinue(
+                codec::take(
+                    buf,
+                    msg_len
+                        .checked_sub(8)
+                        .ok_or(PgWireError::InvalidMessage("short message"))?,
+                )?
+                .freeze(),
+            ),
+            12 => Authentication::SASLFinal(
+                codec::take(
+                    buf,
+                    msg_len
+                        .checked_sub(8)
+                        .ok_or(PgWireError::InvalidMessage("short message"))?,
+                )?
+                .freeze(),
+            ),
             _ => {
                 return Err(PgWireError::InvalidAuthenticationMessageCode(code));
             }
@@ -280,7 +295,12 @@ impl Message for PasswordMessageFamily {
         full_len: usize,
         _ctx: &DecodeContext,
     ) -> PgWireResult<Self> {
-        let body = buf.split_to(full_len - 4);
+        let body = codec::take(
+            buf,
+            full_len
+                .checked_sub(4)
+                .ok_or(PgWireError::InvalidMessage("short message"))?,
+        )?;
         Ok(PasswordMessageFamily::Raw(body))
     }
 }
@@ -291,7 +311,9 @@ impl PasswordMessageFamily {
         match self {
             PasswordMessageFamily::Raw(mut body) => {
                 let len = body.len() + 4;
-                Password::decode_body(&mut body, len, &DecodeContext::default())
+                let message = Password::decode_body(&mut body, len, &DecodeContext::default())?;
+                codec::finish(&body)?;
+                Ok(message)
             }
             PasswordMessageFamily::Password(pass) => Ok(pass),
             _ => Err(PgWireError::FailedToCoercePasswordMessage),
@@ -303,7 +325,10 @@ impl PasswordMessageFamily {
         match self {
             PasswordMessageFamily::Raw(mut body) => {
                 let len = body.len() + 4;
-                SASLInitialResponse::decode_body(&mut body, len, &DecodeContext::default())
+                let message =
+                    SASLInitialResponse::decode_body(&mut body, len, &DecodeContext::default())?;
+                codec::finish(&body)?;
+                Ok(message)
             }
             PasswordMessageFamily::SASLInitialResponse(msg) => Ok(msg),
             _ => Err(PgWireError::FailedToCoercePasswordMessage),
@@ -315,7 +340,9 @@ impl PasswordMessageFamily {
         match self {
             PasswordMessageFamily::Raw(mut body) => {
                 let len = body.len() + 4;
-                SASLResponse::decode_body(&mut body, len, &DecodeContext::default())
+                let message = SASLResponse::decode_body(&mut body, len, &DecodeContext::default())?;
+                codec::finish(&body)?;
+                Ok(message)
             }
             PasswordMessageFamily::SASLResponse(msg) => Ok(msg),
             _ => Err(PgWireError::FailedToCoercePasswordMessage),
@@ -347,7 +374,7 @@ impl Message for Password {
     }
 
     fn decode_body(buf: &mut BytesMut, _: usize, _ctx: &DecodeContext) -> PgWireResult<Self> {
-        let pass = codec::get_cstring(buf).unwrap_or_else(|| "".to_owned());
+        let pass = codec::get_cstring(buf)?.unwrap_or_else(|| "".to_owned());
 
         Ok(Password::new(pass))
     }
@@ -386,8 +413,8 @@ impl Message for ParameterStatus {
     }
 
     fn decode_body(buf: &mut BytesMut, _: usize, _ctx: &DecodeContext) -> PgWireResult<Self> {
-        let name = codec::get_cstring(buf).unwrap_or_else(|| "".to_owned());
-        let value = codec::get_cstring(buf).unwrap_or_else(|| "".to_owned());
+        let name = codec::get_cstring(buf)?.unwrap_or_else(|| "".to_owned());
+        let value = codec::get_cstring(buf)?.unwrap_or_else(|| "".to_owned());
 
         Ok(ParameterStatus::new(name, value))
     }
@@ -464,10 +491,17 @@ impl SecretKey {
 
     pub fn decode(buf: &mut BytesMut, data_len: usize, ctx: &DecodeContext) -> PgWireResult<Self> {
         Self::validate_bytes_len(data_len)?;
+        if ctx.protocol_version == ProtocolVersion::PROTOCOL3_0 && data_len != 4 {
+            return Err(PgWireError::InvalidSecretKey);
+        }
 
         match ctx.protocol_version {
-            ProtocolVersion::PROTOCOL3_2 => Ok(SecretKey::Bytes(buf.split_to(data_len).freeze())),
-            ProtocolVersion::PROTOCOL3_0 => Ok(SecretKey::I32(buf.get_i32())),
+            ProtocolVersion::PROTOCOL3_2 => {
+                Ok(SecretKey::Bytes(codec::take(buf, data_len)?.freeze()))
+            }
+            ProtocolVersion::PROTOCOL3_0 => {
+                Ok(SecretKey::I32(buf.try_get_i32().map_err(codec::truncated)?))
+            }
         }
     }
 }
@@ -507,9 +541,15 @@ impl Message for BackendKeyData {
     }
 
     fn decode_body(buf: &mut BytesMut, msg_len: usize, ctx: &DecodeContext) -> PgWireResult<Self> {
-        let pid = buf.get_i32();
+        let pid = buf.try_get_i32().map_err(codec::truncated)?;
         // data_len = msg_len - msg_len(4) - pid(4)
-        let secret_key = SecretKey::decode(buf, msg_len - 8, ctx)?;
+        let secret_key = SecretKey::decode(
+            buf,
+            msg_len
+                .checked_sub(8)
+                .ok_or(PgWireError::InvalidMessage("short message"))?,
+            ctx,
+        )?;
 
         Ok(BackendKeyData { pid, secret_key })
     }
@@ -569,7 +609,7 @@ impl Message for SslRequest {
     /// want to get an error for non-SslRequest packet.
     fn decode(buf: &mut BytesMut, _ctx: &DecodeContext) -> PgWireResult<Option<Self>> {
         if buf.remaining() >= Self::BODY_SIZE {
-            if Self::is_ssl_request_packet(buf) {
+            if Self::is_ssl_request_packet(buf) && codec::get_length(buf, 0) == Some(8) {
                 buf.advance(8);
                 Ok(Some(SslRequest))
             } else {
@@ -634,7 +674,7 @@ impl Message for GssEncRequest {
     /// want to get an error for non-SslRequest packet.
     fn decode(buf: &mut BytesMut, _ctx: &DecodeContext) -> PgWireResult<Option<Self>> {
         if buf.remaining() >= Self::BODY_SIZE {
-            if Self::is_gss_enc_request_packet(buf) {
+            if Self::is_gss_enc_request_packet(buf) && codec::get_length(buf, 0) == Some(8) {
                 buf.advance(8);
                 Ok(Some(GssEncRequest))
             } else {
@@ -680,12 +720,14 @@ impl Message for SASLInitialResponse {
         _full_len: usize,
         _ctx: &DecodeContext,
     ) -> PgWireResult<Self> {
-        let auth_method = codec::get_cstring(buf).unwrap_or_else(|| "".to_owned());
-        let data_len = buf.get_i32();
+        let auth_method = codec::get_cstring(buf)?.unwrap_or_else(|| "".to_owned());
+        let data_len = buf.try_get_i32().map_err(codec::truncated)?;
         let data = if data_len == -1 {
             None
+        } else if data_len < -1 {
+            return Err(PgWireError::InvalidMessage("invalid SASL data length"));
         } else {
-            Some(buf.split_to(data_len as usize).freeze())
+            Some(codec::take(buf, data_len as usize)?.freeze())
         };
 
         Ok(SASLInitialResponse { auth_method, data })
@@ -719,7 +761,13 @@ impl Message for SASLResponse {
         full_len: usize,
         _ctx: &DecodeContext,
     ) -> PgWireResult<Self> {
-        let data = buf.split_to(full_len - 4).freeze();
+        let data = codec::take(
+            buf,
+            full_len
+                .checked_sub(4)
+                .ok_or(PgWireError::InvalidMessage("short message"))?,
+        )?
+        .freeze();
         Ok(SASLResponse { data })
     }
 }
@@ -769,12 +817,13 @@ impl Message for NegotiateProtocolVersion {
         _full_len: usize,
         _ctx: &DecodeContext,
     ) -> PgWireResult<Self> {
-        let version = buf.get_i32();
-        let option_count = buf.get_i32();
+        let version = buf.try_get_i32().map_err(codec::truncated)?;
+        let option_count = buf.try_get_i32().map_err(codec::truncated)?;
+        codec::ensure_count(option_count as usize, 1, buf)?;
         let mut options = Vec::with_capacity(option_count as usize);
 
         for _ in 0..option_count {
-            options.push(codec::get_cstring(buf).unwrap_or_else(|| "".to_owned()))
+            options.push(codec::get_cstring(buf)?.unwrap_or_else(|| "".to_owned()))
         }
 
         Ok(Self {

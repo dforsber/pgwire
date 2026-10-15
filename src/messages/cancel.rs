@@ -77,8 +77,8 @@ impl Message for CancelRequest {
         }
 
         // skip cancel code
-        buf.advance(4);
-        let pid = buf.get_i32();
+        codec::take(buf, 4)?;
+        let pid = buf.try_get_i32().map_err(codec::truncated)?;
         let secret_key = SecretKey::decode(buf, msg_len - 12, ctx)?;
 
         Ok(CancelRequest { pid, secret_key })

@@ -35,7 +35,7 @@ impl Message for CommandComplete {
     }
 
     fn decode_body(buf: &mut BytesMut, _: usize, _ctx: &DecodeContext) -> PgWireResult<Self> {
-        let tag = codec::get_cstring(buf).unwrap_or_else(|| "".to_owned());
+        let tag = codec::get_cstring(buf)?.unwrap_or_else(|| "".to_owned());
 
         Ok(CommandComplete::new(tag))
     }
@@ -117,7 +117,7 @@ impl Message for ReadyForQuery {
     }
 
     fn decode_body(buf: &mut BytesMut, _: usize, _ctx: &DecodeContext) -> PgWireResult<Self> {
-        let status = TransactionStatus::try_from(buf.get_u8())?;
+        let status = TransactionStatus::try_from(buf.try_get_u8().map_err(codec::truncated)?)?;
         Ok(ReadyForQuery::new(status))
     }
 }
@@ -172,12 +172,12 @@ impl Message for ErrorResponse {
     fn decode_body(buf: &mut BytesMut, _: usize, _ctx: &DecodeContext) -> PgWireResult<Self> {
         let mut fields = Vec::new();
         loop {
-            let code = buf.get_u8();
+            let code = buf.try_get_u8().map_err(codec::truncated)?;
 
             if code == b'\0' {
                 return Ok(ErrorResponse { fields });
             } else {
-                let value = codec::get_cstring(buf).unwrap_or_else(|| "".to_owned());
+                let value = codec::get_cstring(buf)?.unwrap_or_else(|| "".to_owned());
                 fields.push((code, value));
             }
         }
@@ -222,12 +222,12 @@ impl Message for NoticeResponse {
     fn decode_body(buf: &mut BytesMut, _: usize, _ctx: &DecodeContext) -> PgWireResult<Self> {
         let mut fields = Vec::new();
         loop {
-            let code = buf.get_u8();
+            let code = buf.try_get_u8().map_err(codec::truncated)?;
 
             if code == b'\0' {
                 return Ok(NoticeResponse { fields });
             } else {
-                let value = codec::get_cstring(buf).unwrap_or_else(|| "".to_owned());
+                let value = codec::get_cstring(buf)?.unwrap_or_else(|| "".to_owned());
                 fields.push((code, value));
             }
         }
@@ -384,9 +384,9 @@ impl Message for NotificationResponse {
     }
 
     fn decode_body(buf: &mut BytesMut, _: usize, _ctx: &DecodeContext) -> PgWireResult<Self> {
-        let pid = buf.get_i32();
-        let channel = codec::get_cstring(buf).unwrap_or_else(|| "".to_owned());
-        let payload = codec::get_cstring(buf).unwrap_or_else(|| "".to_owned());
+        let pid = buf.try_get_i32().map_err(codec::truncated)?;
+        let channel = codec::get_cstring(buf)?.unwrap_or_else(|| "".to_owned());
+        let payload = codec::get_cstring(buf)?.unwrap_or_else(|| "".to_owned());
 
         Ok(NotificationResponse {
             pid,
