@@ -163,12 +163,14 @@ fn startup_lengths_termination_and_negotiation_magic() {
         assert!(PgWireFrontendMessage::decode(&mut bytes, &ctx).is_err());
     }
     let valid = b"\0\x03\0\0user\0alice\0\0";
+    let mut startup_ctx = DecodeContext::default();
+    startup_ctx.awaiting_ssl = false;
     for n in 0..valid.len() {
         let mut bytes = BytesMut::new();
         bytes.put_u32((n + 4) as u32);
         bytes.extend_from_slice(&valid[..n]);
         assert!(
-            PgWireFrontendMessage::decode(&mut bytes, &ctx).is_err(),
+            PgWireFrontendMessage::decode(&mut bytes, &startup_ctx).is_err(),
             "startup prefix {n}"
         );
     }
@@ -300,5 +302,69 @@ fn generated_complete_frames_never_panic_or_consume_a_neighbour() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn negotiation_preserves_startup_and_cancel_and_buffers_fragments() {
+    use pgwire::messages::SslNegotiationMetaMessage;
+    for magic in [80877103u32, 80877104] {
+        let mut packet = BytesMut::new();
+        packet.put_u32(8);
+        packet.put_u32(magic);
+        for n in 0..8 {
+            let mut prefix = BytesMut::from(&packet[..n]);
+            let before = prefix.clone();
+            assert!(
+                PgWireFrontendMessage::decode(&mut prefix, &DecodeContext::default())
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(prefix, before);
+        }
+        let mut bytes = packet.clone();
+        bytes.extend_from_slice(&packet);
+        let msg = PgWireFrontendMessage::decode(&mut bytes, &DecodeContext::default())
+            .unwrap()
+            .unwrap();
+        match msg {
+            PgWireFrontendMessage::SslNegotiation(SslNegotiationMetaMessage::PostgresSsl(_)) => {
+                assert_eq!(magic, 80877103)
+            }
+            PgWireFrontendMessage::SslNegotiation(SslNegotiationMetaMessage::PostgresGss(_)) => {
+                assert_eq!(magic, 80877104)
+            }
+            _ => panic!("wrong negotiation message"),
+        }
+        assert_eq!(bytes, packet);
+    }
+    for (cancel, body) in [
+        (false, &b"\0\x03\0\0user\0alice\0\0"[..]),
+        (true, &b"\x04\xd2\x16\x2e\0\0\0\x01abcd"[..]),
+    ] {
+        let mut packet = BytesMut::new();
+        packet.put_u32((body.len() + 4) as u32);
+        packet.extend_from_slice(body);
+        let before = packet.clone();
+        let mut ctx = DecodeContext::default();
+        assert!(matches!(
+            PgWireFrontendMessage::decode(&mut packet, &ctx).unwrap(),
+            Some(PgWireFrontendMessage::SslNegotiation(
+                SslNegotiationMetaMessage::None
+            ))
+        ));
+        assert_eq!(packet, before, "negotiation ate the startup/cancel packet");
+        ctx.awaiting_ssl = false;
+        let message = PgWireFrontendMessage::decode(&mut packet, &ctx)
+            .unwrap()
+            .unwrap();
+        if cancel {
+            assert!(matches!(message, PgWireFrontendMessage::CancelRequest(_)));
+        } else if let PgWireFrontendMessage::Startup(s) = message {
+            assert_eq!(s.parameters.get("user").unwrap(), "alice");
+        } else {
+            panic!("wrong startup message");
+        }
+        assert!(packet.is_empty());
     }
 }

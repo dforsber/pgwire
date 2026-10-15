@@ -1,0 +1,34 @@
+{
+  "upstream_commit": "ed036b33e115aa43795236f71df6c8a8bfc36f02",
+  "method": "Scoped backport onto decoder commit 5ccecd5; no full merge or rebase",
+  "linux_protocol": {
+    "status": "PASS",
+    "unit_tests": 37,
+    "regression_tests": 7,
+    "source_guard": "PASS",
+    "source_manifest_sha256": "4f5e49c867b9284c002da48d085bd07d26df9b11e376de82c58995cfa837164b",
+    "log_sha256": "d4c1026cd797db4c72d589a8f112ea0bc6915a5f4b08f7a590aae5d821e1820a"
+  },
+  "macos_product_build": {
+    "exit_code": 0,
+    "seconds": 226.9221593751572,
+    "final_guard": "PASS",
+    "log_sha256": "52a6a1b7658a4c809e7e34b29b8619476ca5ec96348aa6dcfc9570b5f8d8b1bb"
+  },
+  "macos_live": {
+    "status": "PASS",
+    "exit_code": 0,
+    "timeout": false,
+    "seconds": 57.17350008292124,
+    "source_guard": "PASS",
+    "node_guard": "PASS",
+    "guard_errors": [],
+    "server_panic_counts": {
+      "node-1.log": 0,
+      "node-2.log": 0,
+      "node-3.log": 0
+    },
+    "log_sha256": "9f9cffaecb406ae1924ab6e6763dc598df023c9f0967df6287eb93410a8ef48a"
+  },
+  "source_limit": "Canonical tracing checkout preserved; qualification uses isolated source. Full release freeze and independent approval remain open."
+}
