@@ -1,5 +1,8 @@
 use async_trait::async_trait;
+#[cfg(feature = "_aws-lc-rs")]
 use aws_lc_rs::{digest, hmac};
+#[cfg(feature = "_ring")]
+use ring::{digest, hmac};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bytes::Bytes;
 use pgwire::{
