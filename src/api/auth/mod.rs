@@ -205,6 +205,18 @@ pub trait AuthSource: Send + Sync + Debug {
     ///
     /// `Password` has a an optional salt field when it's hashed.
     async fn get_password(&self, login: &LoginInfo) -> PgWireResult<Password>;
+
+    /// The SASL startup handler calls this after a valid SCRAM proof, before any success
+    /// response or ReadyForQuery is sent. An error prevents authentication success.
+    ///
+    /// LoginInfo still contains client-supplied startup values. Implementations
+    /// must bind them to the exact credential used for this exchange, not trust
+    /// a username as authority. Mutable captured credentials must be owned by the
+    /// individual connection; a shared AuthSource must not mix concurrent logins.
+    /// The default preserves existing authentication behavior.
+    async fn on_scram_authenticated(&self, _login: &LoginInfo) -> PgWireResult<()> {
+        Ok(())
+    }
 }
 
 pub async fn protocol_negotiation<C>(client: &mut C, startup_message: &Startup) -> PgWireResult<()>

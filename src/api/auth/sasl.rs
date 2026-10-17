@@ -20,8 +20,8 @@ pub enum SASLState {
     Initial,
     // scram authentication method selected
     ScramClientFirstReceived,
-    // cached password, channel_binding and partial auth-message
-    ScramServerFirstSent(Password, String, String),
+    // cached password, channel binding, partial auth-message and exact server nonce
+    ScramServerFirstSent(Password, String, String, String),
     // finished
     Finished,
 }
@@ -30,7 +30,7 @@ impl SASLState {
     fn is_scram(&self) -> bool {
         matches!(
             self,
-            SASLState::ScramClientFirstReceived | SASLState::ScramServerFirstSent(_, _, _)
+            SASLState::ScramClientFirstReceived | SASLState::ScramServerFirstSent(_, _, _, _)
         )
     }
 }
@@ -70,6 +70,9 @@ impl<P: ServerParameterProvider> StartupHandler for SASLAuthStartupHandler<P> {
             }
             PgWireFrontendMessage::PasswordMessageFamily(mut msg) => {
                 let mut state = self.state.lock().await;
+                if matches!(*state, SASLState::Finished) {
+                    return Err(PgWireError::InvalidSASLState);
+                }
                 if let SASLState::Initial = *state {
                     let sasl_initial_response = msg.into_sasl_initial_response()?;
                     let selected_mechanism = sasl_initial_response.auth_method.as_str();
@@ -94,10 +97,18 @@ impl<P: ServerParameterProvider> StartupHandler for SASLAuthStartupHandler<P> {
                     if let Some(scram) = &self.scram {
                         let (resp, new_state) =
                             scram.process_scram_message(client, msg, &state).await?;
+                        // Consume successful proof before application setup: a
+                        // failure/cancellation must not allow setup to run twice.
+                        let authenticated = matches!(new_state, SASLState::Finished);
+                        *state = new_state;
+                        if authenticated {
+                            scram.auth_db
+                                .on_scram_authenticated(&super::LoginInfo::from_client_info(client))
+                                .await?;
+                        }
                         client
                             .send(PgWireBackendMessage::Authentication(resp))
                             .await?;
-                        *state = new_state;
                     } else {
                         // scram is not configured
                         return Err(PgWireError::UnsupportedSASLAuthMethod("SCRAM".to_string()));

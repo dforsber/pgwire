@@ -18,9 +18,9 @@ use crate::messages::startup::{Authentication, PasswordMessageFamily};
 use super::SASLState;
 
 #[cfg(feature = "_aws-lc-rs")]
-use aws_lc_rs::{digest, hmac, pbkdf2};
+use aws_lc_rs::{constant_time, digest, hmac, pbkdf2};
 #[cfg(feature = "_ring")]
-use ring::{digest, hmac, pbkdf2};
+use ring::{constant_time, digest, hmac, pbkdf2};
 
 #[derive(Debug)]
 pub struct ScramAuth {
@@ -136,7 +136,7 @@ impl ScramAuth {
                 new_nonce.push_str(random_nonce().as_str());
 
                 let server_first = ServerFirst::new(
-                    new_nonce,
+                    new_nonce.clone(),
                     STANDARD.encode(password.salt()),
                     self.iterations,
                 );
@@ -146,6 +146,7 @@ impl ScramAuth {
                     password,
                     client_first.channel_binding(),
                     format!("{},{}", client_first.bare(), &server_first_message),
+                    new_nonce,
                 );
                 let resp = Authentication::SASLContinue(Bytes::from(server_first_message));
 
@@ -155,6 +156,7 @@ impl ScramAuth {
                 ref password,
                 ref channel_binding_prefix,
                 ref partial_auth_msg,
+                ref expected_nonce,
             ) => {
                 // second response, client_final
                 let resp = msg.into_sasl_response()?;
@@ -163,6 +165,9 @@ impl ScramAuth {
 
                 let channel_binding = self.compute_channel_binding(channel_binding_prefix);
                 client_final.validate_channel_binding(&channel_binding)?;
+                if client_final.nonce != *expected_nonce {
+                    return Err(PgWireError::InvalidScramMessage("Nonce mismatch".to_owned()));
+                }
 
                 // Use stored_key and server_key directly from the Password struct
                 // This is the PostgreSQL-compatible approach - no salted_password needed
@@ -172,15 +177,17 @@ impl ScramAuth {
                 let auth_msg = format!("{},{}", partial_auth_msg, client_final.without_proof());
                 let client_signature = hmac(stored_key, auth_msg.as_bytes());
 
-                // Decode the client's proof
-                let client_proof_bytes = STANDARD.decode(&client_final.proof)
-                    .map_err(|e| PgWireError::UserError(Box::new(
-                        crate::error::ErrorInfo::new(
-                            "FATAL".to_string(),
-                            "28P01".to_string(),
-                            format!("Invalid base64 in client proof: {}", e),
-                        )
-                    )))?;
+                // Decode into fixed storage: malformed input cannot allocate a
+                // proof-sized vector, and excess bytes must never be truncated.
+                let mut client_proof_bytes = [0u8; 32];
+                let proof_len = STANDARD
+                    .decode_slice(&client_final.proof, &mut client_proof_bytes)
+                    .map_err(|_| PgWireError::InvalidScramMessage("Invalid client proof".to_owned()))?;
+                if proof_len != client_proof_bytes.len() {
+                    return Err(PgWireError::InvalidScramMessage(
+                        "Invalid proof length".to_owned(),
+                    ));
+                }
 
                 // To verify: client_key = client_proof XOR client_signature
                 // Then: stored_key_check = H(client_key)
@@ -193,7 +200,7 @@ impl ScramAuth {
 
                 let computed_stored_key = h(&client_key);
 
-                if computed_stored_key.as_ref() as &[u8] == stored_key {
+                if constant_time::verify_slices_are_equal(&computed_stored_key, stored_key).is_ok() {
                     // Authentication successful - compute server proof
                     let server_signature = hmac(server_key, auth_msg.as_bytes());
                     let server_final = ServerFinalSuccess::new(STANDARD.encode(server_signature));
