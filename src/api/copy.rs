@@ -59,10 +59,17 @@ where
     C::Error: Debug,
     PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
 {
+    send_copy_out_response_guarded(client, resp, None).await
+}
+
+pub async fn send_copy_out_response_guarded<C>(client: &mut C, resp: CopyResponse, guard: Option<&dyn super::publication::PublicationGuard>) -> PgWireResult<()>
+where
+    C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+    C::Error: Debug,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+{
     let resp = CopyOutResponse::new(resp.format, resp.columns as i16, resp.column_formats);
-    client
-        .send(PgWireBackendMessage::CopyOutResponse(resp))
-        .await?;
+    super::publication::send_guarded(client, PgWireBackendMessage::CopyOutResponse(resp), super::publication::PublicationPoint::QuerySchema, guard).await?;
     Ok(())
 }
 
