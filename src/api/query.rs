@@ -33,10 +33,14 @@ fn is_empty_query(q: &str) -> bool {
 }
 
 use super::RawBytesWriter;
+use super::publication::{PublicationGuard, PublicationPoint, send_guarded, feed_guarded};
 
 /// handler for processing simple query.
 #[async_trait]
 pub trait SimpleQueryHandler: Send + Sync {
+    /// Optional original response authority; callers retain this guard through publication.
+    async fn publication_guard(&self) -> PgWireResult<Option<Arc<dyn PublicationGuard>>> { Ok(None) }
+
     /// Executed on `Query` request arrived. This is how postgres respond to
     /// simple query. The default implementation calls `do_query` with the
     /// incoming query string.
@@ -88,17 +92,21 @@ pub trait SimpleQueryHandler: Send + Sync {
                             .await?;
                     }
                     Response::Query(results) => {
-                        send_query_response(client, results, true).await?;
+                        let guard = self.publication_guard().await?;
+                        send_query_response_guarded(client, results, true, guard.as_deref()).await?;
                     }
                     Response::Execution(tag) => {
-                        send_execution_response(client, tag).await?;
+                        let guard = self.publication_guard().await?;
+                        send_execution_response_guarded(client, tag, guard.as_deref()).await?;
                     }
                     Response::TransactionStart(tag) => {
-                        send_execution_response(client, tag).await?;
+                        let guard = self.publication_guard().await?;
+                        send_execution_response_guarded(client, tag, guard.as_deref()).await?;
                         transaction_status = transaction_status.to_in_transaction_state();
                     }
                     Response::TransactionEnd(tag) => {
-                        send_execution_response(client, tag).await?;
+                        let guard = self.publication_guard().await?;
+                        send_execution_response_guarded(client, tag, guard.as_deref()).await?;
                         transaction_status = transaction_status.to_idle_state();
                     }
                     Response::Error(e) => {
@@ -147,6 +155,9 @@ pub trait SimpleQueryHandler: Send + Sync {
 
 #[async_trait]
 pub trait ExtendedQueryHandler: Send + Sync {
+    /// Optional original response authority; callers retain this guard through publication.
+    async fn publication_guard(&self) -> PgWireResult<Option<Arc<dyn PublicationGuard>>> { Ok(None) }
+
     type Statement: Clone + Send + Sync;
     type QueryParser: QueryParser<Statement = Self::Statement> + Send + Sync;
 
@@ -289,17 +300,21 @@ pub trait ExtendedQueryHandler: Send + Sync {
                         .await?;
                 }
                 Response::Query(results) => {
-                    send_query_response(client, results, false).await?;
+                    let guard = self.publication_guard().await?;
+                    send_query_response_guarded(client, results, false, guard.as_deref()).await?;
                 }
                 Response::Execution(tag) => {
-                    send_execution_response(client, tag).await?;
+                    let guard = self.publication_guard().await?;
+                        send_execution_response_guarded(client, tag, guard.as_deref()).await?;
                 }
                 Response::TransactionStart(tag) => {
-                    send_execution_response(client, tag).await?;
+                    let guard = self.publication_guard().await?;
+                        send_execution_response_guarded(client, tag, guard.as_deref()).await?;
                     transaction_status = transaction_status.to_in_transaction_state();
                 }
                 Response::TransactionEnd(tag) => {
-                    send_execution_response(client, tag).await?;
+                    let guard = self.publication_guard().await?;
+                        send_execution_response_guarded(client, tag, guard.as_deref()).await?;
                     transaction_status = transaction_status.to_idle_state();
                 }
 
@@ -363,7 +378,8 @@ pub trait ExtendedQueryHandler: Send + Sync {
             TARGET_TYPE_BYTE_STATEMENT => {
                 if let Some(stmt) = client.portal_store().get_statement(name) {
                     let describe_response = self.do_describe_statement(client, &stmt).await?;
-                    send_describe_response(client, &describe_response).await?;
+                    let guard = self.publication_guard().await?;
+                    send_describe_response_guarded(client, &describe_response, guard.as_deref()).await?;
                 } else {
                     return Err(PgWireError::StatementNotFound(name.to_owned()));
                 }
@@ -371,7 +387,8 @@ pub trait ExtendedQueryHandler: Send + Sync {
             TARGET_TYPE_BYTE_PORTAL => {
                 if let Some(portal) = client.portal_store().get_portal(name) {
                     let describe_response = self.do_describe_portal(client, &portal).await?;
-                    send_describe_response(client, &describe_response).await?;
+                    let guard = self.publication_guard().await?;
+                    send_describe_response_guarded(client, &describe_response, guard.as_deref()).await?;
                 } else {
                     return Err(PgWireError::PortalNotFound(name.to_owned()));
                 }
@@ -528,6 +545,20 @@ where
     C::Error: Debug,
     PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
 {
+    send_query_response_guarded(client, results, send_describe, None).await
+}
+
+pub async fn send_query_response_guarded<C>(
+    client: &mut C,
+    results: QueryResponse<'_>,
+    send_describe: bool,
+    guard: Option<&dyn PublicationGuard>,
+) -> PgWireResult<()>
+where
+    C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+    C::Error: Debug,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+{
     let command_tag = results.command_tag().to_owned();
     let row_schema = results.row_schema();
     let portal_suspended = results.portal_suspended;
@@ -538,30 +569,24 @@ where
     // row_schema is returned as response of `Describe`.
     if send_describe {
         let row_desc = into_row_description(&row_schema);
-        client
-            .send(PgWireBackendMessage::RowDescription(row_desc))
-            .await?;
+        send_guarded(client, PgWireBackendMessage::RowDescription(row_desc), PublicationPoint::QuerySchema, guard).await?;
     }
 
     let mut rows = 0;
     while let Some(row) = data_rows.next().await {
         let row = row?;
         rows += 1;
-        client.feed(PgWireBackendMessage::DataRow(row)).await?;
+        feed_guarded(client, PgWireBackendMessage::DataRow(row), PublicationPoint::DataRow, guard).await?;
     }
 
     let portal_suspended = suspension_state
         .map(|state| state.load(std::sync::atomic::Ordering::Acquire))
         .unwrap_or(portal_suspended);
     if portal_suspended {
-        client
-            .send(PgWireBackendMessage::PortalSuspended(PortalSuspended))
-            .await?;
+        send_guarded(client, PgWireBackendMessage::PortalSuspended(PortalSuspended), PublicationPoint::QueryCompletion, guard).await?;
     } else {
         let tag = Tag::new(&command_tag).with_rows(rows);
-        client
-            .send(PgWireBackendMessage::CommandComplete(tag.into()))
-            .await?;
+        send_guarded(client, PgWireBackendMessage::CommandComplete(tag.into()), PublicationPoint::QueryCompletion, guard).await?;
     }
 
     Ok(())
@@ -592,9 +617,16 @@ where
     C::Error: Debug,
     PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
 {
-    client
-        .send(PgWireBackendMessage::CommandComplete(tag.into()))
-        .await?;
+    send_execution_response_guarded(client, tag, None).await
+}
+
+pub async fn send_execution_response_guarded<C>(client: &mut C, tag: Tag, guard: Option<&dyn PublicationGuard>) -> PgWireResult<()>
+where
+    C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+    C::Error: Debug,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+{
+    send_guarded(client, PgWireBackendMessage::CommandComplete(tag.into()), PublicationPoint::MutationCompletion, guard).await?;
 
     Ok(())
 }
@@ -645,21 +677,29 @@ where
     PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     DR: DescribeResponse,
 {
+    send_describe_response_guarded(client, describe_response, None).await
+}
+
+pub async fn send_describe_response_guarded<C, DR>(
+    client: &mut C,
+    describe_response: &DR,
+    guard: Option<&dyn PublicationGuard>,
+) -> PgWireResult<()>
+where
+    C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+    C::Error: Debug,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    DR: DescribeResponse,
+{
     if let Some(parameter_types) = describe_response.parameters() {
         // parameter type inference
-        client
-            .send(PgWireBackendMessage::ParameterDescription(
-                ParameterDescription::new(parameter_types.iter().map(|t| t.oid()).collect()),
-            ))
-            .await?;
+        send_guarded(client, PgWireBackendMessage::ParameterDescription(ParameterDescription::new(parameter_types.iter().map(|t| t.oid()).collect())), PublicationPoint::DescribeParameters, guard).await?;
     }
     if describe_response.is_no_data() {
-        client.send(PgWireBackendMessage::NoData(NoData)).await?;
+        send_guarded(client, PgWireBackendMessage::NoData(NoData), PublicationPoint::DescribeSchema, guard).await?;
     } else {
         let row_desc = into_row_description(describe_response.fields());
-        client
-            .send(PgWireBackendMessage::RowDescription(row_desc))
-            .await?;
+        send_guarded(client, PgWireBackendMessage::RowDescription(row_desc), PublicationPoint::DescribeSchema, guard).await?;
     }
 
     Ok(())

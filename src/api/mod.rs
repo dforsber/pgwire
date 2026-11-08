@@ -20,6 +20,7 @@ pub mod cancel;
 pub mod client;
 pub mod copy;
 pub mod portal;
+pub mod publication;
 pub mod query;
 pub mod results;
 pub mod stmt;
