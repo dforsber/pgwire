@@ -1,11 +1,12 @@
-//! Optional response-lifetime checks. The library does not define authority.
-//! A successful check authorizes enqueue, not delivery already buffered by TCP.
+//! Optional response-lifetime checks for cancellation, deadlines and cleanup.
+//! Admit authorization before query execution. These hooks must not resolve
+//! policies or read credential/catalog-grant stores while results drain.
 use crate::{
     error::{PgWireError, PgWireResult},
     messages::PgWireBackendMessage,
 };
 use async_trait::async_trait;
-use futures::{Sink, SinkExt, future};
+use futures::{future, Sink, SinkExt};
 use std::{fmt::Debug, pin::Pin};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -21,10 +22,10 @@ pub enum PublicationPoint {
 
 #[async_trait]
 pub trait PublicationGuard: Send + Sync {
-    /// Async original-proof validation, after transport capacity is available.
+    /// Local lifecycle work after transport capacity is available; no authority I/O.
     async fn before_enqueue(&self, point: PublicationPoint) -> PgWireResult<()>;
-    /// Passive original-owner/epoch/deadline check. No await follows this check
-    /// before start_send; never resolve or install a successor here.
+    /// Passive cancellation/deadline check. No await follows this check before
+    /// start_send; never resolve or install a successor authority here.
     fn check_enqueue(&self, point: PublicationPoint) -> PgWireResult<()>;
     /// Interrupt a blocked transport waiter without requiring socket progress.
     async fn cancelled(&self, _point: PublicationPoint) -> PgWireError {
@@ -45,7 +46,7 @@ where
 {
     if let Some(guard) = guard {
         // Exclusive &mut ownership keeps the capacity reservation valid while
-        // the original proof is checked. No other writer can consume readiness.
+        // lifecycle hooks run. No other writer can consume readiness.
         let ready = future::poll_fn(|cx| Pin::new(&mut *client).poll_ready(cx));
         tokio::select! {
             biased;
